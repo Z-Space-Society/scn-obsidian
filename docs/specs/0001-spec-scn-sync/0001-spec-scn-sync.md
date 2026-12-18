@@ -338,8 +338,20 @@ and `md`.
 - Names are stored in Unicode NFC.
 - Two names in one folder **collide** when they are equal after NFC and case
   folding. macOS and iOS file systems cannot hold both.
-- A name the local file system refuses is skipped and reported, never
-  rewritten.
+- A name holding any of `* " \ / < > : | ?` or a control character cannot be
+  a file name on at least one system Obsidian runs on (Windows refuses them
+  all; Obsidian refuses `:` on macOS, iOS and Android). The relay refuses
+  them in new names. One the relay holds anyway, written before it refused
+  them or by another client, is never written to disk: the note, or every
+  note under a folder with such a name, is reported as not syncing. A write
+  the vault refuses for any other reason is reported the same way, with the
+  vault's own message, and never stops the connect procedure (V3).
+- A reported note that is on the relay with no file here has three actions
+  in the status, since Obsidian has no file to rename or delete: **Rename on
+  SCN** (offered with each such character made `-`), **Move to trash** (to
+  `_TRASH/<its path>` with every name on the way made fileable), and
+  **Delete permanently** (T3). Each changes the entry whose name is the
+  problem, which is a folder when a folder's name is.
 
 ### D6. Wording to copy into the relay spec
 
@@ -358,9 +370,11 @@ question:
 >   `folder` and `md` and ignores every other entry: it does not walk it,
 >   list it, search it or admit it to a vault's reachable set.
 > - A name is one path segment: not empty, not `.` or `..`, no `/`, no
->   leading dot, stored in NFC. `create_note` refuses any other name, and
->   refuses a name that collides with an existing entry after NFC and case
->   folding.
+>   leading dot, none of `* " \ < > : | ?` or a control character, stored in
+>   NFC. `create_note` and `move_note` refuse any other name, and refuse a
+>   name that collides with an existing entry after NFC and case folding.
+> - `trash_note` moves an entry to `_TRASH/<its path>` in its workspace;
+>   `delete_note` removes it for good (see the plugin spec, T6).
 > - **Path resolution with duplicate names.** When a folder holds two entries
 >   whose names collide, the entry whose `url` sorts lowest as a string is
 >   the one the path refers to. Clients rename the others; see the plugin
@@ -860,6 +874,23 @@ Otherwise the file goes to the trash, where the member can get it back.
 This is a heuristic. The plugin cannot learn what the relay holds, because
 the relay drops the messages that would say so. See open question 3.
 
+### T6. Trash and delete
+
+Two verbs, the same on every device and over MCP, and any member of a shared
+workspace may use both:
+
+- **Trash** moves a note or folder to `_TRASH/<its path>` at the top of its
+  workspace. `_TRASH` is an ordinary folder here: it syncs, the member sees
+  it, and moving something out of it restores it. Over MCP this is
+  `trash_note`; in Obsidian, moving the note into `_TRASH/`.
+- **Delete** removes the entry for good (T3). Deleting a file in Obsidian is
+  a delete, as it always was, and so is `delete_note`. Deleting `_TRASH`, or
+  something in it, empties the trash. The note's document stays on the
+  relay, open to its creator alone.
+
+A trash or delete made elsewhere reaches this vault as any move (T2) or
+delete (T3) does.
+
 ## What syncs
 
 - **`.md` files only.** Every other file is left alone: never uploaded,
@@ -956,7 +987,7 @@ Where the member sees state:
 | Surface | Shows | Desktop | iOS |
 |---|---|---|---|
 | Ribbon icon | State at a glance; tap opens the status | yes | yes |
-| Status bar item | The same | yes | not available |
+| Status bar item | The same; a click opens the status | yes | not available |
 | Settings tab | Account, vault, last sync, counts, every action | yes | yes |
 | Notices | Only for something the member must act on | yes | yes |
 

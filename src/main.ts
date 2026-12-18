@@ -199,7 +199,11 @@ export default class ScnSync extends Plugin {
 		this.addSettingTab(new ScnSyncSettingTab(this.app, this));
 		this.ribbonEl = this.addRibbonIcon("refresh-cw", "SCN Sync", () => new StatusModal(this.app, this).open());
 		// Not available on iOS, where the ribbon and settings carry the status.
+		// A click opens the status, as the ribbon icon does.
 		this.statusEl = this.addStatusBarItem();
+		this.statusEl.addClass("mod-clickable");
+		this.statusEl.setAttribute("aria-label", "Open sync status");
+		this.registerDomEvent(this.statusEl, "click", () => new StatusModal(this.app, this).open());
 		this.showStatus();
 
 		this.registerDomEvent(document, "visibilitychange", () => {
@@ -679,6 +683,20 @@ export default class ScnSync extends Plugin {
 			new Notice("SCN Sync: several notes are not available from SCN. Check the workspace on Corliss's Notes page.", 0);
 		}
 		this.vaultProblemShown = problem;
+	}
+
+	// The stuck list's actions on SCN (see ui/stuck.ts), by a note's path in
+	// this vault. Null, or why nothing was done.
+	renameOnRelay(path: string, name: string): Promise<string | null> {
+		return this.mounts?.renameOnRelay(path, name) ?? Promise.resolve("SCN Sync is not syncing now.");
+	}
+
+	trashOnRelay(path: string): Promise<string | null> {
+		return this.mounts?.trashOnRelay(path) ?? Promise.resolve("SCN Sync is not syncing now.");
+	}
+
+	deleteOnRelay(path: string): Promise<string | null> {
+		return this.mounts?.deleteOnRelay(path) ?? Promise.resolve("SCN Sync is not syncing now.");
 	}
 
 	// Corliss's Notes page, the only place a private vault is made.

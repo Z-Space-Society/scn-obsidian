@@ -3,10 +3,17 @@ import type ScnSync from "../main.ts";
 import { SetupModal } from "./setup.ts";
 import { statusRows } from "./status.ts";
 
-// A row with a button. Obsidian searches the name and description given
+// A row with buttons. Obsidian searches the name and description given
 // here; the render sets them on the row as well.
-function buttonRow(name: string, desc: string, button: (b: ButtonComponent) => void): SettingDefinition {
-	return { name, desc, render: (setting) => void setting.setName(name).setDesc(desc).addButton(button) };
+function buttonRow(name: string, desc: string, ...buttons: Array<(b: ButtonComponent) => void>): SettingDefinition {
+	return {
+		name,
+		desc,
+		render: (setting) => {
+			setting.setName(name).setDesc(desc);
+			for (const button of buttons) setting.addButton(button);
+		},
+	};
 }
 
 // M11. Where new notes go, and the button that puts them in the private
@@ -83,11 +90,19 @@ export class ScnSyncSettingTab extends PluginSettingTab {
 				heading: "Status",
 				visible: settings.connected,
 				// Note paths and live counts, not settings to search for.
-				items: statusRows(plugin).map(({ name, desc, button }) => ({
-					...(button
-						? buttonRow(name, desc, (b) => {
-								b.setButtonText(button.text).onClick(button.onClick);
-							})
+				items: statusRows(plugin).map(({ name, desc, buttons }) => ({
+					...(buttons
+						? buttonRow(
+								name,
+								desc,
+								...buttons.map((button) => (b: ButtonComponent) => {
+									b.setButtonText(button.text).onClick(async () => {
+										await button.onClick();
+										plugin.onChange?.();
+									});
+									if (button.warning) b.setDestructive();
+								}),
+							)
 						: { name, desc }),
 					searchable: false,
 				})),

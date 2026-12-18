@@ -1,6 +1,8 @@
 // Per-note sync state, spec L2, and the file access the sync works through.
 // Both are interfaces so the sync runs under `node --test` against memory.
 
+import { localNameProblem } from "./schema.ts";
+
 export interface NoteState {
 	path: string;
 	url: string;
@@ -73,8 +75,17 @@ export class MemoryFiles implements Files {
 		return this.files.get(path) ?? null;
 	}
 
+	// Obsidian's refusal of a name no device can hold, which a write or a
+	// rename throws, so tests meet the failure the vault would.
+	private refuse(path: string) {
+		if (path.split("/").some((segment) => localNameProblem(segment) !== null)) {
+			throw new Error('File name cannot contain any of the following characters: * " \\ / < > : | ?');
+		}
+	}
+
 	async write(path: string, text: string, expected?: string | null) {
 		if (expected !== undefined && (this.files.get(path) ?? null) !== expected) return false;
+		this.refuse(path);
 		this.files.set(path, text);
 		this.addParents(path);
 		return true;
@@ -95,6 +106,7 @@ export class MemoryFiles implements Files {
 
 	async rename(from: string, to: string) {
 		if (this.files.has(to) || this.hasFolder(to)) return false;
+		this.refuse(to);
 		if (this.files.has(from)) {
 			this.files.set(to, this.files.get(from)!);
 			this.files.delete(from);
@@ -123,6 +135,7 @@ export class MemoryFiles implements Files {
 	}
 
 	async makeFolder(path: string) {
+		this.refuse(path);
 		if (path !== "") this.addParents(`${path}/x`);
 	}
 

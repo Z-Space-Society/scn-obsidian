@@ -6,7 +6,7 @@ import * as A from "@automerge/automerge/slim";
 import { decodeHeads, type AutomergeUrl, type DocHandle, type Repo, type UrlHeads } from "@automerge/automerge-repo/slim";
 import { splicesBetween } from "../diff.ts";
 import { type Files, type NoteState, type NoteStore, sha256 } from "../notes.ts";
-import { FOLDER, NOTE, conflictName, nameKey, noteText, validName, type FolderDoc } from "../schema.ts";
+import { FOLDER, NOTE, conflictName, fileableName, localNameProblem, nameKey, noteText, validName, type FolderDoc } from "../schema.ts";
 import { type Tree, nameOf, parentOf, walk, within } from "../tree.ts";
 import { addEntry, collides, newFolder, newNote, removeEntry, renameEntry, type EntryType } from "./structure.ts";
 
@@ -23,6 +23,10 @@ export const VANISHED_MIN = 20;
 // N5. This many notes unavailable at once is a problem with the vault.
 export const VAULT_PROBLEM_MIN = 3;
 export const UNAVAILABLE = "Not available from SCN.";
+// The folder at the top of each workspace that a note is moved to when it is
+// put in the trash. An ordinary folder: it syncs, and moving a note out of it
+// restores it. The relay's trash_note uses the same one.
+export const TRASH = "_TRASH";
 
 // What the connect procedure will do, shown to the member before it runs.
 export interface Plan {
@@ -83,6 +87,37 @@ function ancestors(path: string): string[] {
 // A path under `from`, moved to the same place under `to`.
 function moved(path: string, from: string, to: string): string {
 	return to + path.slice(from.length);
+}
+
+// D5. Why a path cannot be a file on every device, or null: a name in it
+// that holds a character some system Obsidian runs on refuses.
+export function unwritable(path: string): string | null {
+	const segments = path.split("/");
+	for (let i = 0; i < segments.length; i++) {
+		const problem = localNameProblem(segments[i]);
+		if (problem === null) continue;
+		return i === segments.length - 1 ? `Its name ${problem}.` : `Its folder "${segments[i]}" ${problem}.`;
+	}
+	return null;
+}
+
+function couldNotWrite(e: unknown): string {
+	return `Could not be written here: ${e instanceof Error ? e.message : String(e)}`;
+}
+
+// The `n`th name to try for something whose own name is taken: ` (2)` before
+// a note's extension, after a folder's name. The relay numbers the same way.
+function numbered(name: string, type: EntryType, n: number): string {
+	const dot = type === FOLDER ? -1 : name.lastIndexOf(".");
+	return dot > 0 ? `${name.slice(0, dot)} (${n})${name.slice(dot)}` : `${name} (${n})`;
+}
+
+// The entry a stuck note's actions change: the first folder on its path whose
+// name cannot be a file, or the note itself.
+export interface StuckEntry {
+	path: string;
+	url: string;
+	type: EntryType;
 }
 
 class Refused extends Error {}
@@ -314,6 +349,12 @@ export class Sync {
 		const plan: Plan = { download: [], adopt: [], copy: [], localOnly: [] };
 		const found = new Map<string, { url: string; text: string; heads: string[] }>();
 		for (const [path, url] of tree.notes) {
+			// D5. Never written, so never in the plan: reported instead.
+			const refused = unwritable(path);
+			if (refused) {
+				this.notSynced.set(path, refused);
+				continue;
+			}
 			const handle = this.handles.get(url);
 			const text = handle?.isReady() ? noteText(handle.doc()) : null;
 			// Not available yet. Inbound writes it when it arrives.
@@ -335,7 +376,15 @@ export class Sync {
 			if (local !== null) await this.keepCopy(path, local);
 		}
 		for (const [path, { url, text, heads }] of found) {
-			if (!plan.adopt.includes(path)) await files.write(path, text);
+			if (!plan.adopt.includes(path)) {
+				// One note the vault refuses must not stop the rest connecting.
+				try {
+					await files.write(path, text);
+				} catch (e) {
+					this.notSynced.set(path, couldNotWrite(e));
+					continue;
+				}
+			}
 			await this.record(path, url, text, heads);
 		}
 		this.connected = true;
@@ -385,6 +434,13 @@ export class Sync {
 		const { files } = this.options;
 		const url = this.paths.get(path);
 		if (url === undefined) return;
+		// D5. A name no device can hold is reported, never written.
+		const refused = unwritable(path);
+		if (refused) {
+			// Kept when it already says more, such as where the file still is.
+			if (!this.notSynced.get(path)?.startsWith(refused)) this.notSynced.set(path, refused);
+			return;
+		}
 		const handle = this.handles.get(url);
 		if (handle?.isUnavailable()) this.notSynced.set(path, UNAVAILABLE);
 		if (!handle?.isReady()) return;
@@ -468,10 +524,20 @@ export class Sync {
 	// left alone and the note queued again.
 	// `heads` is the version `text` was read from. `offline` marks an edit
 	// sent with no connection open (T5).
+	// A write the vault refuses is reported, not retried on every walk.
 	private async writeThenRecord(path: string, url: string, text: string, heads: string[], local: string | null, offline = false) {
-		if (local !== text && !(await this.options.files.write(path, text, local))) {
-			this.schedule(path);
-			return;
+		if (local !== text) {
+			let wrote: boolean;
+			try {
+				wrote = await this.options.files.write(path, text, local);
+			} catch (e) {
+				this.notSynced.set(path, couldNotWrite(e));
+				return;
+			}
+			if (!wrote) {
+				this.schedule(path);
+				return;
+			}
 		}
 		await this.record(path, url, text, heads, offline);
 		this.notSynced.delete(path);
@@ -785,6 +851,105 @@ export class Sync {
 		}
 	}
 
+	// --- The stuck list's actions -----------------------------------------
+	//
+	// A note on the relay that was never written here can't be renamed or
+	// deleted from Obsidian, which has no file for it. These change its entry
+	// on the relay instead, with the same folder edits as T1 to T3. Each
+	// returns null, or why it did nothing.
+
+	// Whether a note is on the relay with no file here yet.
+	onRelayOnly(path: string): boolean {
+		return this.paths.has(path) && !this.states.has(path);
+	}
+
+	// The entry the actions change for a stuck note: the first folder on its
+	// path whose name cannot be a file, or the note itself.
+	stuckEntry(path: string): StuckEntry | null {
+		if (!this.onRelayOnly(path)) return null;
+		const segments = path.split("/");
+		for (let i = 1; i < segments.length; i++) {
+			if (localNameProblem(segments[i - 1]) === null) continue;
+			const folder = segments.slice(0, i).join("/");
+			const url = this.tree?.folders.get(folder);
+			return url ? { path: folder, url, type: FOLDER } : null;
+		}
+		return { path, url: this.paths.get(path)!, type: NOTE };
+	}
+
+	// Rename the entry, in place, to a name every device can hold.
+	renameOnRelay(path: string, name: string): Promise<string | null> {
+		return this.onRelay(path, (entry) => {
+			const wanted = name.trim().normalize("NFC");
+			if (!validName(wanted)) return "That name is not synced: it is empty or starts with a dot.";
+			const problem = localNameProblem(wanted);
+			if (problem) return `That name ${problem}.`;
+			if (entry.type === NOTE && !wanted.toLowerCase().endsWith(".md")) return "A note's name ends in .md.";
+			const folder = this.folderHandle(parentOf(entry.path));
+			if (!folder) return "Its folder is not available from SCN yet.";
+			if (collides(folder.doc(), wanted, entry.url)) return `Something named "${wanted}" is already there on SCN.`;
+			folder.change((doc) => renameEntry(doc, entry.url, wanted));
+			return null;
+		});
+	}
+
+	// To `_TRASH/<its path>`, with every name on the way made fileable so it
+	// is not stuck again there, and numbered if the name is taken.
+	trashOnRelay(path: string): Promise<string | null> {
+		return this.onRelay(path, async (entry) => {
+			if (within(entry.path, TRASH)) return "It is already in the trash. Rename it, or delete it for good.";
+			const source = this.folderHandle(parentOf(entry.path));
+			if (!source) return "Its folder is not available from SCN yet.";
+			const parent = parentOf(entry.path);
+			const into = [TRASH, ...(parent === "" ? [] : parent.split("/").map(fileableName))].join("/");
+			const destination = await this.ensureFolder(into);
+			const base = fileableName(nameOf(entry.path));
+			let name = base;
+			for (let n = 2; collides(destination.doc(), name, entry.url); n++) name = numbered(base, entry.type, n);
+			// T2: added first, then removed, so a move cut short leaves it at
+			// two paths rather than none.
+			destination.change((doc) => addEntry(doc, name, entry.type, entry.url));
+			source.change((doc) => removeEntry(doc, entry.url));
+			return null;
+		});
+	}
+
+	// T3. The entry goes for good. The document stays on the relay, open to
+	// its creator alone, as when a note is deleted in Obsidian.
+	deleteOnRelay(path: string): Promise<string | null> {
+		return this.onRelay(path, (entry) => {
+			const folder = this.folderHandle(parentOf(entry.path));
+			if (!folder) return "Its folder is not available from SCN yet.";
+			folder.change((doc) => removeEntry(doc, entry.url));
+			return null;
+		});
+	}
+
+	// One action, as a structure change, followed by a walk that brings the
+	// vault in line with what it did.
+	private async onRelay(path: string, act: (entry: StuckEntry) => string | null | Promise<string | null>): Promise<string | null> {
+		let result: string | null = "SCN Sync stopped before it could do this.";
+		await this.structure(async () => {
+			if (!this.connected || this.stopped || !this.tree) return;
+			const entry = this.stuckEntry(path);
+			if (!entry) {
+				result = "It is not on SCN as it was. Open the status again.";
+				return;
+			}
+			try {
+				result = await act(entry);
+			} catch (e) {
+				if (!(e instanceof Refused)) throw e;
+				result = e.message;
+			}
+			if (result !== null) return;
+			this.structureVersion++;
+			this.notSynced.delete(path);
+		});
+		if (result === null) void this.refresh();
+		return result;
+	}
+
 	// --- Structure changes made elsewhere ---------------------------------
 
 	// Brings this vault in line with the relay's tree: the first time, notes
@@ -893,6 +1058,8 @@ export class Sync {
 			// Gone, still here, or a move in progress.
 			if (to === undefined || to === from || tree.folders.get(from) === url) continue;
 			if (!files.hasFolder(from) || files.hasFolder(to)) continue;
+			// A name no device can hold: its notes are each reported instead.
+			if (unwritable(to)) continue;
 			await this.settle((p) => within(p, from) || within(p, to));
 			const inside = [...this.states.keys()].filter((p) => within(p, from));
 			for (const path of inside) await this.moveState(path, moved(path, from, to), undefined);
@@ -911,6 +1078,13 @@ export class Sync {
 		const from = state.path;
 		await this.settle((p) => p === from || p === to);
 		if (this.states.get(from) !== state) return false;
+		// D5. Reported at its new path, where the stuck list's actions find
+		// it on the relay. The file stays where it is, still synced.
+		const refused = unwritable(to);
+		if (refused) {
+			this.notSynced.set(to, `${refused} Here it is still at ${from}.`);
+			return false;
+		}
 		if (this.states.has(to) || (await files.read(to)) !== null) {
 			this.notSynced.set(from, `Moved to ${to} elsewhere, and a different note is already there.`);
 			return false;

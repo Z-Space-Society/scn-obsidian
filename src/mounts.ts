@@ -12,7 +12,7 @@
 
 import type { Repo } from "@automerge/automerge-repo/slim";
 import type { Files, NoteStore } from "./notes.ts";
-import { nameKey } from "./schema.ts";
+import { FOLDER, nameKey } from "./schema.ts";
 import { ScopedFiles } from "./scoped.ts";
 import { EVENT_BATCH_MS, Sync, type Plan } from "./sync/sync.ts";
 import { within } from "./tree.ts";
@@ -62,6 +62,19 @@ export interface CrossMove {
 }
 
 export type ClosableStore = NoteStore & { close?: () => Promise<void> };
+
+// A note that is not syncing, as the status shows it.
+export interface StuckNote {
+	// Where it is, or would be, in this Obsidian vault.
+	path: string;
+	// Where it is on SCN: the vault's relay path, then the path inside it.
+	relayPath: string;
+	reason: string;
+	// On the relay with no file here: what the relay-side actions are for.
+	// The entry they change, which is a folder when a folder's name is the
+	// problem, by its relay path.
+	entry: { relayPath: string; folder: boolean } | null;
+}
 
 export interface MountsOptions {
 	repo: Repo;
@@ -677,10 +690,40 @@ export class Mounts {
 		return [...this.mounts.values()].flatMap(({ record, sync }) => sync.unsent().map((p) => `${record.folder}/${p}`));
 	}
 
-	notSynced(): Array<[string, string]> {
+	notSynced(): StuckNote[] {
 		return [...this.mounts.values()].flatMap(({ record, sync }) =>
-			[...sync.notSynced].map(([p, reason]): [string, string] => [`${record.folder}/${p}`, reason]),
+			[...sync.notSynced].map(([p, reason]): StuckNote => {
+				const entry = sync.stuckEntry(p);
+				return {
+					path: `${record.folder}/${p}`,
+					relayPath: `${record.path}/${p}`,
+					reason,
+					entry: entry && { relayPath: `${record.path}/${entry.path}`, folder: entry.type === FOLDER },
+				};
+			}),
 		);
+	}
+
+	// The stuck list's actions, by a note's path in this Obsidian vault. Each
+	// returns null, or why it did nothing.
+	renameOnRelay(path: string, name: string): Promise<string | null> {
+		return this.onRelay(path, (sync, p) => sync.renameOnRelay(p, name));
+	}
+
+	trashOnRelay(path: string): Promise<string | null> {
+		return this.onRelay(path, (sync, p) => sync.trashOnRelay(p));
+	}
+
+	deleteOnRelay(path: string): Promise<string | null> {
+		return this.onRelay(path, (sync, p) => sync.deleteOnRelay(p));
+	}
+
+	private async onRelay(path: string, act: (sync: Sync, path: string) => Promise<string | null>): Promise<string | null> {
+		const mount = this.owner(path);
+		if (!mount) return "Its workspace is not syncing now.";
+		const result = await act(mount.sync, this.relative(mount, path));
+		this.options.onStatus();
+		return result;
 	}
 
 	guarding(): number {

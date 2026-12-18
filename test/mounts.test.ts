@@ -609,3 +609,26 @@ describe("where new notes go", () => {
 		assert.equal(off.daily, null);
 	});
 });
+
+describe("a note on the relay that cannot be a file here", () => {
+	it("is listed by its relay path, and its actions reach its own vault", async () => {
+		const setup = await mounted();
+		const meeting = note(setup.relay, "Meeting 9:30.md", "agenda\n");
+		const test = folder(setup.relay, "Test", [["Meeting 9:30.md", meeting]]);
+		setup.notes.change((doc: any) => doc.docs.push({ name: "Test", type: "folder", url: test.url }));
+		const path = "Private/Notes/Test/Meeting 9:30.md";
+		await eventually(() => setup.mounts.notSynced().length === 1, "the report");
+		const [stuck] = setup.mounts.notSynced();
+		assert.equal(stuck.path, path);
+		assert.equal(stuck.relayPath, path);
+		assert.match(stuck.reason, /^Its name has ":"/);
+		assert.deepEqual(stuck.entry, { relayPath: path, folder: false });
+
+		assert.equal(await setup.mounts.renameOnRelay(path, "Meeting 9-30.md"), null);
+		await eventually(() => setup.files.files.get("Private/Notes/Test/Meeting 9-30.md") === "agenda\n", "the download");
+		await eventually(async () => (await onRelay(setup.relay, setup.notes))["Test/Meeting 9-30.md"] === "agenda\n", "the rename on the relay");
+		assert.deepEqual(await onRelay(setup.relay, setup.garden), { "Welcome.md": "Hi Scott and Boris.\n" });
+		assert.deepEqual(setup.mounts.notSynced(), []);
+		assert.equal(await setup.mounts.deleteOnRelay("Elsewhere/x.md"), "Its workspace is not syncing now.");
+	});
+});
